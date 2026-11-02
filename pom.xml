@@ -18,13 +18,13 @@
 
     <properties>
 
-        <revision>1.76.1</revision>
+        <revision>1.76.2</revision>
 
         <ecos.commons.version>3.9.0</ecos.commons.version>
         <ecos.records.version>3.76.12</ecos.records.version>
 
         <ecos.model-lib.version>2.40.0</ecos.model-lib.version>
-        <ecos.txn-lib.version>1.4.4</ecos.txn-lib.version>
+        <ecos.txn-lib.version>1.7.1</ecos.txn-lib.version>
 
         <ecos.test-commons.version>1.14.0</ecos.test-commons.version>
 

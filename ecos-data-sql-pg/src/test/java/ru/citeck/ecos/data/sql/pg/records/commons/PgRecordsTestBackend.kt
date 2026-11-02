@@ -280,7 +280,10 @@ class PgRecordsTestBackend(webAppApi: EcosWebAppApiMock) : DbRecordsTestBackend 
 
     init {
         val managedDataSource = BasicManagedDataSource()
-        managedDataSource.transactionManager = JavaXaTxnManagerAdapter(webAppApi.getProperties())
+        // The registry batches the pool's per-connection synchronizations into one before-commit action.
+        val txnAdapter = JavaXaTxnManagerAdapter(webAppApi.getProperties())
+        managedDataSource.transactionManager = txnAdapter
+        managedDataSource.transactionSynchronizationRegistry = txnAdapter
         managedDataSource.xaDataSourceInstance = TestContainers.getPostgres().getXaDataSource()
         managedDataSource.defaultAutoCommit = false
         managedDataSource.autoCommitOnReturn = false
