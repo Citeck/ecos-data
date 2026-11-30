@@ -931,7 +931,10 @@ class DbRecord(
         return permsValue.getRecordPerms().hasReadPerms()
     }
 
-    private fun isUserHasAccessByVisibleInWorkspaces(userWorkspaces: Set<String>): Boolean {
+    internal fun isUserHasAccessByVisibleInWorkspaces(userWorkspaces: Set<String>): Boolean {
+        if (userWorkspaces.isEmpty()) {
+            return false
+        }
         val visibleInWs = additionalAtts[ATT_VISIBLE_IN_WORKSPACES] ?: return false
         return when (visibleInWs) {
             is Collection<*> -> visibleInWs.any { ref ->

@@ -21,6 +21,10 @@ import ru.citeck.ecos.records2.RecordConstants
 import ru.citeck.ecos.records3.RecordsService
 import ru.citeck.ecos.records3.record.atts.dto.RecordAtts
 import ru.citeck.ecos.records3.record.atts.schema.ScalarType
+import ru.citeck.ecos.records3.record.request.RequestContext
+import ru.citeck.ecos.records3.utils.RecordRefUtils
+import ru.citeck.ecos.txn.lib.TxnContext
+import ru.citeck.ecos.txn.lib.transaction.Transaction
 import ru.citeck.ecos.webapp.api.constants.AppName
 import ru.citeck.ecos.webapp.api.entity.EntityRef
 import java.time.Instant
@@ -32,6 +36,47 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
 
         const val MUTATION_FROM_PARENT_FLAG = "__mutationFromParent"
         const val MUTATION_FROM_CHILD_FLAG = "__mutationFromChild"
+
+        private val parentDroppingChildTxnKey = ParentDroppingChildTxnKey()
+
+        private class ParentDroppingChildTxnKey
+
+        private fun normalizeRef(ref: EntityRef): EntityRef {
+            val mapping = RequestContext.getCurrent()?.ctxData?.sourceIdMapping
+            return if (mapping.isNullOrEmpty()) {
+                ref
+            } else {
+                RecordRefUtils.mapAppIdAndSourceId(ref, ref.getAppName(), mapping)
+            }
+        }
+
+        private fun registerParentDroppingChild(txn: Transaction, key: Pair<EntityRef, EntityRef>) {
+            val dropping = txn.getData(parentDroppingChildTxnKey) { HashMap<Pair<EntityRef, EntityRef>, Int>() }
+            dropping[key] = (dropping[key] ?: 0) + 1
+        }
+
+        private fun unregisterParentDroppingChild(txn: Transaction, key: Pair<EntityRef, EntityRef>) {
+            val dropping = txn.getData(parentDroppingChildTxnKey) { HashMap<Pair<EntityRef, EntityRef>, Int>() }
+            val count = dropping[key] ?: return
+            if (count <= 1) {
+                dropping.remove(key)
+            } else {
+                dropping[key] = count - 1
+            }
+        }
+
+        fun isParentDroppingChildInCurrentTxn(parentRef: EntityRef, childRef: EntityRef): Boolean {
+            if (EntityRef.isEmpty(parentRef) || EntityRef.isEmpty(childRef)) {
+                return false
+            }
+            val txn = TxnContext.getTxnOrNull() ?: return false
+            val dropping = txn.getData(parentDroppingChildTxnKey) { HashMap<Pair<EntityRef, EntityRef>, Int>() }
+            if (dropping.isEmpty()) {
+                return false
+            }
+            val key = normalizeRef(parentRef) to normalizeRef(childRef)
+            return (dropping[key] ?: 0) > 0
+        }
 
         /**
          * [RecMutAssocHandler.updateParentRefOfChildren] over a bare [RecordsService], for a caller
@@ -123,7 +168,22 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
                     if (disableAudit) {
                         childAtts.setAtt(DbRecordsControlAtts.DISABLE_AUDIT, true)
                     }
-                    recordsService.mutate(childAtts)
+                    val txn = if (!add && EntityRef.isNotEmpty(parentRef)) TxnContext.getTxnOrNull() else null
+                    val droppingKey = if (txn != null) {
+                        normalizeRef(parentRef) to normalizeRef(childRef)
+                    } else {
+                        null
+                    }
+                    if (txn != null && droppingKey != null) {
+                        registerParentDroppingChild(txn, droppingKey)
+                    }
+                    try {
+                        recordsService.mutate(childAtts)
+                    } finally {
+                        if (txn != null && droppingKey != null) {
+                            unregisterParentDroppingChild(txn, droppingKey)
+                        }
+                    }
                 }
             }
         }
@@ -686,7 +746,27 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
         disableEvents: Boolean = false,
         disableAudit: Boolean = false
     ) {
-        updateParentRefOfChildren(ctx.recordsService, parentRef, attId, childRefs, add, disableEvents, disableAudit)
+        val normalizedParentRef = if (EntityRef.isNotEmpty(parentRef)) {
+            parentRef.withDefaultAppName(ctx.appName)
+        } else {
+            parentRef
+        }
+        val normalizedChildRefs = childRefs.map {
+            if (EntityRef.isNotEmpty(it)) {
+                it.withDefaultAppName(ctx.appName)
+            } else {
+                it
+            }
+        }
+        updateParentRefOfChildren(
+            ctx.recordsService,
+            normalizedParentRef,
+            attId,
+            normalizedChildRefs,
+            add,
+            disableEvents,
+            disableAudit
+        )
     }
 
     private data class AddedRemovedAssocs(

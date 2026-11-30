@@ -58,25 +58,49 @@ class DbRecordsPermsDao(
                             record
                         }
                         var perms: DbRecordPerms? = null
-                        if (authorities.contains(ModelUtils.WORKSPACE_SYSTEM_ROLE)) {
-                            val workspaceId = daoCtx.recordsService.getAtt(
-                                recordToGetPerms,
-                                "${RecordConstants.ATT_WORKSPACE}${ScalarType.LOCAL_ID_SCHEMA}"
-                            ).asText()
-                            if (!daoCtx.workspaceService.isWorkspaceWithGlobalEntities(workspaceId)) {
-                                perms = if (daoCtx.workspaceService.isSystemOrWsSystemAuth(
-                                        SimpleAuthData(user, authorities.toList()),
-                                        workspaceId
-                                    )
-                                ) {
-                                    DbRecordAllowedAllPerms
+                        if (recordToGetPerms != null) {
+                            val authData = SimpleAuthData(user, authorities.toList())
+                            if (!AuthContext.isSystemAuth(authData)) {
+                                val workspaceId = if (recordToGetPerms is DbRecord) {
+                                    recordToGetPerms.getWorkspaceId().orEmpty()
                                 } else {
-                                    DbRecordDeniedAllPerms
+                                    daoCtx.recordsService.getAtt(
+                                        recordToGetPerms,
+                                        "${RecordConstants.ATT_WORKSPACE}${ScalarType.LOCAL_ID_SCHEMA}"
+                                    ).asText()
+                                }
+                                if (!daoCtx.workspaceService.isWorkspaceWithGlobalEntities(workspaceId)) {
+                                    if (authorities.contains(ModelUtils.WORKSPACE_SYSTEM_ROLE)) {
+                                        perms = if (daoCtx.workspaceService.isSystemOrWsSystemAuth(
+                                                authData,
+                                                workspaceId
+                                            )
+                                        ) {
+                                            DbRecordAllowedAllPerms
+                                        } else {
+                                            DbRecordDeniedAllPerms
+                                        }
+                                    } else {
+                                        val userWorkspaces = if (user.isNotBlank()) {
+                                            daoCtx.workspaceService.getUserWorkspaces(user)
+                                        } else {
+                                            emptySet()
+                                        }
+                                        if (!userWorkspaces.contains(workspaceId)) {
+                                            perms = if (isVisibleInWorkspaces(recordToGetPerms, userWorkspaces)) {
+                                                ReadOnlyRecordPerms(
+                                                    permsComponent.getRecordPerms(user, authorities, recordToGetPerms)
+                                                )
+                                            } else {
+                                                DbRecordDeniedAllPerms
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        if (perms == null && recordToGetPerms != null) {
-                            perms = permsComponent.getRecordPerms(user, authorities, recordToGetPerms)
+                            if (perms == null) {
+                                perms = permsComponent.getRecordPerms(user, authorities, recordToGetPerms)
+                            }
                         }
                         DbRecordPermsContext(perms ?: DbRecordAllowedAllPerms)
                     }
@@ -103,18 +127,35 @@ class DbRecordsPermsDao(
             ArrayList(recordIds)
         }
         val refIds = getEntityRefIds(recordIdsList)
-        val result = arrayListOf<DbEntityPermsDto>()
-        for ((idx, refId) in refIds.withIndex()) {
-            if (refId != -1L) {
-                result.add(
-                    DbEntityPermsDto(
-                        refId,
-                        getRecordPerms(recordIdsList[idx]).getAuthoritiesWithReadPermission()
+        return AuthContext.runAsSystem {
+            val result = arrayListOf<DbEntityPermsDto>()
+            for ((idx, refId) in refIds.withIndex()) {
+                if (refId != -1L) {
+                    result.add(
+                        DbEntityPermsDto(
+                            refId,
+                            getRecordPerms(recordIdsList[idx]).getAuthoritiesWithReadPermission()
+                        )
                     )
-                )
+                }
             }
+            result
         }
-        return result
+    }
+
+    private fun isVisibleInWorkspaces(record: Any, userWorkspaces: Set<String>): Boolean {
+        if (userWorkspaces.isEmpty()) {
+            return false
+        }
+        return if (record is DbRecord) {
+            record.isUserHasAccessByVisibleInWorkspaces(userWorkspaces)
+        } else {
+            val visibleInWorkspaces = daoCtx.recordsService.getAtt(
+                record,
+                "${DbRecord.ATT_VISIBLE_IN_WORKSPACES}[]${ScalarType.LOCAL_ID_SCHEMA}"
+            ).asStrList()
+            visibleInWorkspaces.any { userWorkspaces.contains(it) }
+        }
     }
 
     private fun getEntityRefIds(recordIds: List<String>): List<Long> {
@@ -124,5 +165,22 @@ class DbRecordsPermsDao(
         return recordIds.map {
             entitiesByExtId[it]?.refId ?: -1
         }
+    }
+
+    private class ReadOnlyRecordPerms(
+        private val delegate: DbRecordPerms
+    ) : DbRecordPerms {
+
+        override fun getAdditionalPerms(): Set<String> = emptySet()
+
+        override fun getAuthoritiesWithReadPermission(): Set<String> = delegate.getAuthoritiesWithReadPermission()
+
+        override fun hasReadPerms(): Boolean = delegate.hasReadPerms()
+
+        override fun hasWritePerms(): Boolean = false
+
+        override fun hasAttWritePerms(name: String): Boolean = false
+
+        override fun hasAttReadPerms(name: String): Boolean = delegate.hasAttReadPerms(name)
     }
 }

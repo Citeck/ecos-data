@@ -17,6 +17,7 @@ import ru.citeck.ecos.data.sql.records.assocs.DbAssocsService
 import ru.citeck.ecos.data.sql.records.computed.DbComputedAttsComponent
 import ru.citeck.ecos.data.sql.records.dao.DbRecordsDaoCtx
 import ru.citeck.ecos.data.sql.records.dao.DbRecordsDaoCtxAware
+import ru.citeck.ecos.data.sql.records.dao.atts.DbRecPermsValue
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecord
 import ru.citeck.ecos.data.sql.records.dao.content.DbRecordsContentDao
 import ru.citeck.ecos.data.sql.records.dao.mutate.RecMutAssocHandler
@@ -46,6 +47,7 @@ import ru.citeck.ecos.records3.record.dao.query.RecsGroupQueryDao
 import ru.citeck.ecos.records3.record.dao.query.dto.query.RecordsQuery
 import ru.citeck.ecos.records3.record.dao.query.dto.res.RecsQueryRes
 import ru.citeck.ecos.txn.lib.TxnContext
+import ru.citeck.ecos.webapp.api.constants.AppName
 import ru.citeck.ecos.webapp.api.content.EcosContentData
 import ru.citeck.ecos.webapp.api.content.EcosContentWriter
 import ru.citeck.ecos.webapp.api.entity.EntityRef
@@ -216,15 +218,60 @@ class DbRecordsDao(
             record.getAtt(RecordConstants.ATT_PARENT).isNull() &&
             !record.getAtt(DbRecordsControlAtts.RELEASE_CHILD).asBoolean()
         ) {
-            val entity = dataService.doWithPermsPolicy(QueryPermsPolicy.PUBLIC) {
-                dataService.findByExtId(record.id, emptyMap())
-            }
-            if (entity != null) {
-                delete(listOf(record.id), false)
-                return record.id
+            return TxnContext.doInTxn {
+                val entity = dataService.doWithPermsPolicy(QueryPermsPolicy.PUBLIC) {
+                    dataService.findByExtId(record.id, emptyMap())
+                }
+                if (entity != null) {
+                    checkMutationFromParentDeletePerms(record.id, entity)
+                    delete(listOf(record.id), false)
+                    record.id
+                } else {
+                    daoCtx.mutateDao.mutate(record)
+                }
             }
         }
         return daoCtx.mutateDao.mutate(record)
+    }
+
+    private fun checkMutationFromParentDeletePerms(recordId: String, entity: DbEntity) {
+        if (AuthContext.isRunAsSystem()) {
+            return
+        }
+        val parentRefId = entity.attributes[RecordConstants.ATT_PARENT] as? Long
+        if (parentRefId == null || parentRefId < 0L) {
+            return
+        }
+        val parentRef = daoCtx.recordRefService.getEntityRefById(parentRefId)
+        if (EntityRef.isEmpty(parentRef) || parentRef.getAppName() == AppName.ALFRESCO) {
+            return
+        }
+        if (daoCtx.workspaceService.isRunAsSystemOrWsSystem(DbRecord(daoCtx, entity).getWorkspaceId())) {
+            return
+        }
+        val childGlobalRef = daoCtx.getGlobalRef(recordId)
+        val isParentDroppingChild =
+            RecMutAssocHandler.isParentDroppingChildInCurrentTxn(parentRef, childGlobalRef) ||
+                (
+                    entity.refId >= 0L &&
+                        RecMutAssocHandler.isParentDroppingChildInCurrentTxn(
+                            parentRef,
+                            daoCtx.recordRefService.getEntityRefById(entity.refId)
+                        )
+                    )
+        if (isParentDroppingChild) {
+            return
+        }
+        val hasParentWritePerms = daoCtx.recordsService.getAtt(
+            parentRef,
+            "${DbRecord.ATT_PERMISSIONS}._has.${DbRecPermsValue.PERMS_WRITE}?bool!false"
+        ).asBoolean()
+        if (!hasParentWritePerms) {
+            throw I18nRuntimeException(
+                "ecos-data.permission-denied.delete",
+                mapOf("recordRef" to childGlobalRef)
+            )
+        }
     }
 
     fun getRecordPerms(record: Any): DbRecordPermsContext {

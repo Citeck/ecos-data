@@ -5,6 +5,7 @@ import ru.citeck.ecos.context.lib.auth.AuthGroup
 import ru.citeck.ecos.context.lib.auth.data.SimpleAuthData
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecPermsValue
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecord
+import ru.citeck.ecos.model.lib.utils.ModelUtils
 import ru.citeck.ecos.model.lib.workspace.WorkspaceService
 import ru.citeck.ecos.records2.RecordConstants
 import ru.citeck.ecos.records3.RecordsService
@@ -17,6 +18,21 @@ class DefaultDbPermsComponent(
     private val workspaceService: WorkspaceService
 ) : DbPermsComponent {
 
+    companion object {
+        private val DENIED_PERMS_ATTS = PermsAtts(
+            canRead = false,
+            canWrite = false,
+            authoritiesWithReadPerms = emptyList(),
+            additionalPerms = emptyList()
+        )
+        private val READ_ONLY_PERMS_ATTS = PermsAtts(
+            canRead = true,
+            canWrite = false,
+            authoritiesWithReadPerms = listOf(AuthGroup.EVERYONE),
+            additionalPerms = emptyList()
+        )
+    }
+
     override fun getRecordPerms(user: String, authorities: Set<String>, record: Any): DbRecordPerms {
         val parentRef = AuthContext.runAsSystem {
             recordsService.getAtt(record, "${RecordConstants.ATT_PARENT}?id").asText().toEntityRef()
@@ -27,18 +43,32 @@ class DefaultDbPermsComponent(
                 recordsService.getAtts(record, RecWoParentAtts::class.java)
             }
             val userAuthData = SimpleAuthData(user, authorities.toList())
-            val canWrite = !recAtts.hasSystemType ||
-                workspaceService.isSystemOrWsSystemOrAdminAuth(
-                    userAuthData,
-                    recAtts.workspace
-                )
-
-            PermsAtts(
-                canRead = true,
-                canWrite = canWrite,
-                authoritiesWithReadPerms = listOf(AuthGroup.EVERYONE),
-                additionalPerms = listOf(DbRecPermsValue.ADDITIONAL_PERMS_ALL)
-            )
+            if (!workspaceService.isWorkspaceWithGlobalEntities(recAtts.workspace) &&
+                !workspaceService.isSystemOrWsSystemAuth(userAuthData, recAtts.workspace)
+            ) {
+                if (authorities.contains(ModelUtils.WORKSPACE_SYSTEM_ROLE)) {
+                    DENIED_PERMS_ATTS
+                } else {
+                    val userWorkspaces = if (user.isNotBlank()) {
+                        AuthContext.runAsSystem {
+                            workspaceService.getUserWorkspaces(user)
+                        }
+                    } else {
+                        emptySet()
+                    }
+                    if (!userWorkspaces.contains(recAtts.workspace)) {
+                        if (recAtts.visibleInWorkspaces.any { userWorkspaces.contains(it) }) {
+                            READ_ONLY_PERMS_ATTS
+                        } else {
+                            DENIED_PERMS_ATTS
+                        }
+                    } else {
+                        createAllowedPermsAtts(recAtts, userAuthData)
+                    }
+                }
+            } else {
+                createAllowedPermsAtts(recAtts, userAuthData)
+            }
         } else {
             AuthContext.runAs(user, authorities.toList()) {
                 recordsService.getAtts(parentRef, PermsAtts::class.java)
@@ -47,11 +77,27 @@ class DefaultDbPermsComponent(
         return DefaultRecPerms(parentAtts)
     }
 
+    private fun createAllowedPermsAtts(recAtts: RecWoParentAtts, userAuthData: SimpleAuthData): PermsAtts {
+        val canWrite = !recAtts.hasSystemType ||
+            workspaceService.isSystemOrWsSystemOrAdminAuth(
+                userAuthData,
+                recAtts.workspace
+            )
+        return PermsAtts(
+            canRead = true,
+            canWrite = canWrite,
+            authoritiesWithReadPerms = listOf(AuthGroup.EVERYONE),
+            additionalPerms = listOf(DbRecPermsValue.ADDITIONAL_PERMS_ALL)
+        )
+    }
+
     private class RecWoParentAtts(
         @AttName("${RecordConstants.ATT_TYPE}.system?bool!")
         val hasSystemType: Boolean,
         @AttName("_workspace?localId!")
-        val workspace: String
+        val workspace: String,
+        @AttName("${DbRecord.ATT_VISIBLE_IN_WORKSPACES}[]?localId!")
+        val visibleInWorkspaces: List<String> = emptyList()
     )
 
     private class PermsAtts(
