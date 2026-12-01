@@ -116,11 +116,13 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
          * @param disableAudit as in [updateParentRefOfChildren]. **System context only.**
          */
         @JvmStatic
+        @JvmOverloads
         fun releaseChildren(
             recordsService: RecordsService,
             childRefs: Collection<EntityRef>,
             disableEvents: Boolean = false,
-            disableAudit: Boolean = false
+            disableAudit: Boolean = false,
+            parentRef: EntityRef = EntityRef.EMPTY
         ) {
             for (childRef in childRefs) {
                 if (EntityRef.isEmpty(childRef)) {
@@ -137,7 +139,22 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
                 if (disableAudit) {
                     childAtts.setAtt(DbRecordsControlAtts.DISABLE_AUDIT, true)
                 }
-                recordsService.mutate(childAtts)
+                val txn = if (EntityRef.isNotEmpty(parentRef)) TxnContext.getTxnOrNull() else null
+                val droppingKey = if (txn != null) {
+                    normalizeRef(parentRef) to normalizeRef(childRef)
+                } else {
+                    null
+                }
+                if (txn != null && droppingKey != null) {
+                    registerParentDroppingChild(txn, droppingKey)
+                }
+                try {
+                    recordsService.mutate(childAtts)
+                } finally {
+                    if (txn != null && droppingKey != null) {
+                        unregisterParentDroppingChild(txn, droppingKey)
+                    }
+                }
             }
         }
 
@@ -702,11 +719,25 @@ class RecMutAssocHandler(private val ctx: DbRecordsDaoCtx) {
         childrenChanges.forEach {
             val attribute = childAssociations.first { column -> column.attribute.id == it.key }.attribute
             if (DbRecordsUtils.isChildDetachAllowed(attribute)) {
+                val normalizedParentRef = if (EntityRef.isNotEmpty(parentRef)) {
+                    parentRef.withDefaultAppName(ctx.appName)
+                } else {
+                    parentRef
+                }
+                val normalizedChildRefs = it.value.removed.map { id ->
+                    val ref = childRefsById[id] ?: error("Child ref doesn't found by id $id")
+                    if (EntityRef.isNotEmpty(ref)) {
+                        ref.withDefaultAppName(ctx.appName)
+                    } else {
+                        ref
+                    }
+                }
                 releaseChildren(
                     ctx.recordsService,
-                    it.value.removed.map { id -> childRefsById[id] ?: error("Child ref doesn't found by id $id") },
+                    normalizedChildRefs,
                     disableEvents,
-                    disableAudit
+                    disableAudit,
+                    normalizedParentRef
                 )
             } else {
                 addOrRemoveParentRef.invoke(it.key, it.value.removed, false)

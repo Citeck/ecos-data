@@ -113,7 +113,7 @@ object DbRecordsControlAtts {
      * undoing what it wrote, or an attribute that stopped being a child association.
      *
      * The mutation still clears both columns and still leaves the parent's own links alone.
-     * System context only.
+     * Reserved for system context or internal parent-initiated detachment (`allowChildDetach`).
      */
     const val RELEASE_CHILD = "__releaseChild"
 }

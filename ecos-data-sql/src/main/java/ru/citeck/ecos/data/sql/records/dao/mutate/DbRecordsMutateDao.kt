@@ -372,6 +372,10 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
         if (disableEvents && !isRunAsSystem) {
             error("${DbRecordsControlAtts.DISABLE_EVENTS} attribute can't be used outside of system context")
         }
+        val releaseChild = record.getAtt(DbRecordsControlAtts.RELEASE_CHILD).asBoolean()
+        if (releaseChild && !isRunAsSystem) {
+            checkReleaseChildPerms(entityToMutate, isNewEntity)
+        }
         val contentCreated = getContentCreated(record)
         val contentCreator = record.getAtt(DbRecordsControlAtts.CONTENT_CREATOR).asText()
         if ((contentCreated != null || contentCreator.isNotBlank()) && !disableAudit) {
@@ -1974,6 +1978,31 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
             )
         }
         return RequestedWorkspace(workspaceRef, isRunAsSystem)
+    }
+
+    private fun checkReleaseChildPerms(entity: DbEntity, isNewEntity: Boolean) {
+        if (isNewEntity) {
+            error("${DbRecordsControlAtts.RELEASE_CHILD} attribute can't be used outside of system context")
+        }
+        if (workspaceService.isRunAsSystemOrWsSystem(DbRecord(daoCtx, entity).getWorkspaceId())) {
+            return
+        }
+        val parentRefId = entity.attributes[RecordConstants.ATT_PARENT] as? Long
+        if (parentRefId == null || parentRefId < 0L) {
+            error("${DbRecordsControlAtts.RELEASE_CHILD} attribute can't be used outside of system context")
+        }
+        val parentRef = recordRefService.getEntityRefById(parentRefId)
+        if (EntityRef.isEmpty(parentRef) || parentRef.getAppName() == AppName.ALFRESCO) {
+            error("${DbRecordsControlAtts.RELEASE_CHILD} attribute can't be used outside of system context")
+        }
+        if (daoCtx.recordsDao.isParentDroppingChildInCurrentTxn(parentRef, entity.extId, entity)) {
+            return
+        }
+        if (daoCtx.recordsDao.isLocalParentRef(parentRef) ||
+            !daoCtx.recordsDao.hasParentAssocWritePerms(parentRef, entity)
+        ) {
+            error("${DbRecordsControlAtts.RELEASE_CHILD} attribute can't be used outside of system context")
+        }
     }
 
     private class RequestedWorkspace(

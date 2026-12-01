@@ -10,6 +10,7 @@ import ru.citeck.ecos.context.lib.auth.AuthGroup
 import ru.citeck.ecos.context.lib.auth.AuthRole
 import ru.citeck.ecos.context.lib.auth.AuthUser
 import ru.citeck.ecos.context.lib.auth.data.EmptyAuth
+import ru.citeck.ecos.data.sql.records.DbRecordsControlAtts
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecPermsValue
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecord
 import ru.citeck.ecos.data.sql.records.dao.mutate.RecMutAssocHandler
@@ -35,6 +36,12 @@ class DbRecordsWorkspacePermsAndParentDeleteTest : DbRecordsTestBase() {
                     .withType(AttributeType.ASSOC)
                     .withMultiple(true)
                     .withConfig(ObjectData.create().set("child", true))
+                    .build(),
+                AttributeDef.create()
+                    .withId("detachableAssoc")
+                    .withType(AttributeType.ASSOC)
+                    .withMultiple(true)
+                    .withConfig(ObjectData.create().set("child", true).set("allowChildDetach", true))
                     .build()
             )
             .withDefaultWorkspace(defaultWorkspace)
@@ -456,7 +463,8 @@ class DbRecordsWorkspacePermsAndParentDeleteTest : DbRecordsTestBase() {
                 .isEmpty()
         }
 
-        // Legitimate direct __mutationFromParent by user with write perms on parent (cross-service path)
+        // Direct __mutationFromParent by user with write perms on local parent + childAssoc
+        // must also notify parent so no dangling link remains in parent.childAssoc
         val child2 = AuthContext.runAsSystem {
             createRecord(
                 "text" to "child2",
@@ -475,6 +483,10 @@ class DbRecordsWorkspacePermsAndParentDeleteTest : DbRecordsTestBase() {
             )
         }
         assertRecordNotExists(child2)
+        AuthContext.runAsSystem {
+            assertThat(records.getAtt(parent, "childAssoc[]?id").asList(EntityRef::class.java))
+                .isEmpty()
+        }
 
         // Legitimate cascade delete of parent still works
         val child3 = AuthContext.runAsSystem {
@@ -537,5 +549,156 @@ class DbRecordsWorkspacePermsAndParentDeleteTest : DbRecordsTestBase() {
         }
 
         assertRecordExists(child, "child")
+    }
+
+    @Test
+    fun mutationFromParentDeleteIsBlockedWhenParentAssocAttIsProtected() {
+        registerPrivateWorkspaceType()
+
+        workspaceService.setUserWorkspaces("user", setOf("ws-private"))
+        workspaceService.setUserWorkspaces("owner", setOf("ws-private"))
+
+        val parent = AuthContext.runAsSystem {
+            createRecord("text" to "parent")
+        }
+        val child = AuthContext.runAsSystem {
+            createRecord(
+                "text" to "child",
+                RecordConstants.ATT_PARENT to parent,
+                RecordConstants.ATT_PARENT_ATT to "childAssoc"
+            )
+        }
+        val grandChild = AuthContext.runAsSystem {
+            createRecord(
+                "text" to "grandchild",
+                RecordConstants.ATT_PARENT to child,
+                RecordConstants.ATT_PARENT_ATT to "childAssoc"
+            )
+        }
+
+        // user has record-level WRITE on parent and child, but childAssoc attribute on parent is protected for user
+        setAuthoritiesWithWritePerms(parent, "user", "owner")
+        setAuthoritiesWithAttWritePerms(parent, "childAssoc", "owner")
+        setAuthoritiesWithWritePerms(child, "user", "owner")
+        setAuthoritiesWithWritePerms(grandChild, "user", "owner")
+
+        AuthContext.runAs("user", listOf(AuthRole.USER)) {
+            assertThat(records.getAtt(parent, "_edge.childAssoc.protected?bool").asBoolean()).isTrue()
+
+            val ex = assertThrows<I18nRuntimeException> {
+                records.mutate(
+                    child,
+                    mapOf(
+                        RecMutAssocHandler.MUTATION_FROM_PARENT_FLAG to true,
+                        RecordConstants.ATT_PARENT to null
+                    )
+                )
+            }
+            assertThat(ex.message).contains("Permissions Denied. You can't delete record")
+        }
+
+        assertRecordExists(parent, "parent")
+        assertRecordExists(child, "child")
+        assertRecordExists(grandChild, "grandchild")
+        AuthContext.runAsSystem {
+            assertThat(records.getAtt(parent, "childAssoc[]?id").asList(EntityRef::class.java))
+                .containsExactly(child)
+        }
+
+        // owner has write on both parent and childAssoc -> normal removal via parent succeeds
+        AuthContext.runAs("owner", listOf(AuthRole.USER)) {
+            assertThat(records.getAtt(parent, "_edge.childAssoc.protected?bool").asBoolean()).isFalse()
+            records.mutateAtt(parent, "att_rem_childAssoc", child)
+        }
+        assertRecordNotExists(child)
+        assertRecordNotExists(grandChild)
+        AuthContext.runAsSystem {
+            assertThat(records.getAtt(parent, "childAssoc[]?id").asList(EntityRef::class.java))
+                .isEmpty()
+        }
+    }
+
+    @Test
+    fun releaseChildControlAttCannotBypassParentPermsWhileLegitimateDetachStillWorks() {
+        registerPrivateWorkspaceType()
+
+        workspaceService.setUserWorkspaces("user", setOf("ws-private"))
+        workspaceService.setUserWorkspaces("owner", setOf("ws-private"))
+
+        val parent = AuthContext.runAsSystem {
+            createRecord("text" to "parent")
+        }
+        val child = AuthContext.runAsSystem {
+            createRecord(
+                "text" to "child",
+                RecordConstants.ATT_PARENT to parent,
+                RecordConstants.ATT_PARENT_ATT to "childAssoc"
+            )
+        }
+        val detachableChild = AuthContext.runAsSystem {
+            createRecord(
+                "text" to "detachable",
+                RecordConstants.ATT_PARENT to parent,
+                RecordConstants.ATT_PARENT_ATT to "detachableAssoc"
+            )
+        }
+
+        // user has WRITE on child & detachableChild, but only READ on parent
+        setAuthoritiesWithReadPerms(parent, "user", "owner")
+        setAuthoritiesWithWritePerms(parent, "owner")
+        setAuthoritiesWithWritePerms(child, "user", "owner")
+        setAuthoritiesWithWritePerms(detachableChild, "user", "owner")
+
+        // Spoofed __releaseChild by user without parent write perms must be rejected
+        AuthContext.runAs("user", listOf(AuthRole.USER)) {
+            val ex = assertThrows<RuntimeException> {
+                records.mutate(
+                    child,
+                    mapOf(
+                        RecMutAssocHandler.MUTATION_FROM_PARENT_FLAG to true,
+                        DbRecordsControlAtts.RELEASE_CHILD to true,
+                        RecordConstants.ATT_PARENT to null,
+                        RecordConstants.ATT_PARENT_ATT to null
+                    )
+                )
+            }
+            assertThat(ex.message).contains(DbRecordsControlAtts.RELEASE_CHILD)
+        }
+
+        // Direct __releaseChild even by owner (bypassing parent) must be rejected for local parent
+        AuthContext.runAs("owner", listOf(AuthRole.USER)) {
+            val ex = assertThrows<RuntimeException> {
+                records.mutate(
+                    child,
+                    mapOf(
+                        RecMutAssocHandler.MUTATION_FROM_PARENT_FLAG to true,
+                        DbRecordsControlAtts.RELEASE_CHILD to true,
+                        RecordConstants.ATT_PARENT to null,
+                        RecordConstants.ATT_PARENT_ATT to null
+                    )
+                )
+            }
+            assertThat(ex.message).contains(DbRecordsControlAtts.RELEASE_CHILD)
+        }
+
+        // Parent link and child._parent must remain intact
+        AuthContext.runAsSystem {
+            assertThat(records.getAtt(child, "${RecordConstants.ATT_PARENT}?id").asText())
+                .isEqualTo(parent.toString())
+            assertThat(records.getAtt(child, RecordConstants.ATT_PARENT_ATT).asText())
+                .isEqualTo("childAssoc")
+            assertThat(records.getAtt(parent, "childAssoc[]?id").asList(EntityRef::class.java))
+                .containsExactly(child)
+        }
+
+        // Legitimate detach via parent mutation on allowChildDetach=true association still works for non-system user
+        AuthContext.runAs("owner", listOf(AuthRole.USER)) {
+            records.mutateAtt(parent, "att_rem_detachableAssoc", detachableChild)
+        }
+        assertRecordExists(detachableChild, "detachable")
+        AuthContext.runAsSystem {
+            assertThat(records.getAtt(detachableChild, "${RecordConstants.ATT_PARENT}?id").asText()).isEmpty()
+            assertThat(records.getAtt(parent, "detachableAssoc[]?id").asList(EntityRef::class.java)).isEmpty()
+        }
     }
 }

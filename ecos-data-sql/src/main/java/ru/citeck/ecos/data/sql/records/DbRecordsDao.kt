@@ -223,8 +223,8 @@ class DbRecordsDao(
                     dataService.findByExtId(record.id, emptyMap())
                 }
                 if (entity != null) {
-                    checkMutationFromParentDeletePerms(record.id, entity)
-                    delete(listOf(record.id), false)
+                    val notifyParent = resolveMutationFromParentDeleteNotifyParent(record.id, entity)
+                    delete(listOf(record.id), notifyParent)
                     record.id
                 } else {
                     daoCtx.mutateDao.mutate(record)
@@ -234,44 +234,87 @@ class DbRecordsDao(
         return daoCtx.mutateDao.mutate(record)
     }
 
-    private fun checkMutationFromParentDeletePerms(recordId: String, entity: DbEntity) {
+    private fun resolveMutationFromParentDeleteNotifyParent(recordId: String, entity: DbEntity): Boolean {
         if (AuthContext.isRunAsSystem()) {
-            return
+            return false
         }
         val parentRefId = entity.attributes[RecordConstants.ATT_PARENT] as? Long
         if (parentRefId == null || parentRefId < 0L) {
-            return
+            return false
         }
         val parentRef = daoCtx.recordRefService.getEntityRefById(parentRefId)
         if (EntityRef.isEmpty(parentRef) || parentRef.getAppName() == AppName.ALFRESCO) {
-            return
+            return false
         }
         if (daoCtx.workspaceService.isRunAsSystemOrWsSystem(DbRecord(daoCtx, entity).getWorkspaceId())) {
-            return
+            return false
+        }
+        if (isParentDroppingChildInCurrentTxn(parentRef, recordId, entity)) {
+            return false
         }
         val childGlobalRef = daoCtx.getGlobalRef(recordId)
-        val isParentDroppingChild =
-            RecMutAssocHandler.isParentDroppingChildInCurrentTxn(parentRef, childGlobalRef) ||
-                (
-                    entity.refId >= 0L &&
-                        RecMutAssocHandler.isParentDroppingChildInCurrentTxn(
-                            parentRef,
-                            daoCtx.recordRefService.getEntityRefById(entity.refId)
-                        )
-                    )
-        if (isParentDroppingChild) {
-            return
-        }
-        val hasParentWritePerms = daoCtx.recordsService.getAtt(
-            parentRef,
-            "${DbRecord.ATT_PERMISSIONS}._has.${DbRecPermsValue.PERMS_WRITE}?bool!false"
-        ).asBoolean()
-        if (!hasParentWritePerms) {
+        if (!hasParentAssocWritePerms(parentRef, entity)) {
             throw I18nRuntimeException(
                 "ecos-data.permission-denied.delete",
                 mapOf("recordRef" to childGlobalRef)
             )
         }
+        // For a local parent that is NOT dropping this child in the current transaction,
+        // notifyParent=true ensures parent.<parentAtt> is cleaned up instead of leaving a dangling reference.
+        return isLocalParentRef(parentRef)
+    }
+
+    internal fun isLocalParentRef(parentRef: EntityRef): Boolean {
+        val parentAppName = parentRef.getAppName()
+        return parentAppName.isEmpty() || parentAppName == daoCtx.appName
+    }
+
+    internal fun isParentDroppingChildInCurrentTxn(
+        parentRef: EntityRef,
+        recordId: String,
+        entity: DbEntity
+    ): Boolean {
+        val normalizedParentRef = parentRef.withDefaultAppName(daoCtx.appName)
+        val childGlobalRef = daoCtx.getGlobalRef(recordId)
+        if (RecMutAssocHandler.isParentDroppingChildInCurrentTxn(parentRef, childGlobalRef) ||
+            RecMutAssocHandler.isParentDroppingChildInCurrentTxn(normalizedParentRef, childGlobalRef)
+        ) {
+            return true
+        }
+        if (entity.refId >= 0L) {
+            val childRefById = daoCtx.recordRefService.getEntityRefById(entity.refId)
+            val normalizedChildRefById = childRefById.withDefaultAppName(daoCtx.appName)
+            return RecMutAssocHandler.isParentDroppingChildInCurrentTxn(parentRef, childRefById) ||
+                RecMutAssocHandler.isParentDroppingChildInCurrentTxn(normalizedParentRef, childRefById) ||
+                RecMutAssocHandler.isParentDroppingChildInCurrentTxn(normalizedParentRef, normalizedChildRefById)
+        }
+        return false
+    }
+
+    internal fun hasParentAssocWritePerms(parentRef: EntityRef, entity: DbEntity): Boolean {
+        val parentAttId = entity.attributes[RecordConstants.ATT_PARENT_ATT] as? Long
+        val parentAtt = if (parentAttId != null && parentAttId >= 0L) {
+            daoCtx.assocsService.getAttById(parentAttId)
+        } else {
+            ""
+        }
+        val writeAtt = "${DbRecord.ATT_PERMISSIONS}._has.${DbRecPermsValue.PERMS_WRITE}?bool!false"
+        val protectedAtt = if (parentAtt.isNotBlank()) {
+            "${RecordConstants.ATT_EDGE}.$parentAtt.protected?bool!false"
+        } else {
+            null
+        }
+        val attsToReq = if (protectedAtt != null) {
+            listOf(writeAtt, protectedAtt)
+        } else {
+            listOf(writeAtt)
+        }
+        val parentPermsAtts = daoCtx.recordsService.getAtts(parentRef, attsToReq)
+        val hasParentWritePerms = parentPermsAtts.getAtt(writeAtt).asBoolean()
+        if (!hasParentWritePerms) {
+            return false
+        }
+        return protectedAtt == null || !parentPermsAtts.getAtt(protectedAtt).asBoolean()
     }
 
     fun getRecordPerms(record: Any): DbRecordPermsContext {
