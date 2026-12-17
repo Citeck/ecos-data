@@ -25,3 +25,4 @@ docs/superpowers
 
 # Review worktrees created by a collaborating session - not part of the repository
 .review-worktrees
+.revmux
