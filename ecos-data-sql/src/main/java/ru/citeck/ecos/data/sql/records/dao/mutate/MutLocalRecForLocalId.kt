@@ -50,13 +50,22 @@ class MutLocalRecForLocalId(
         }
         if (!isRecursiveCall) {
             if (attDef.computed.type != ComputedAttType.NONE) {
-                if (attDef.computed.type == ComputedAttType.COUNTER &&
-                    attributes.has(name) &&
-                    !mutComputeCtx.counterAttsToUpdate.contains(name)
-                ) {
-                    val counterValue = attributes[name]
-                    if (isNonEmptyCounterValue(counterValue)) {
-                        return counterValue
+                if (attDef.computed.type == ComputedAttType.COUNTER) {
+                    if (mutComputeCtx.disableCounters) {
+                        if (!attributes.has(name)) {
+                            return null
+                        }
+                        val counterValue = attributes[name]
+                        if (!isNonEmptyCounterValue(counterValue)) {
+                            return null
+                        }
+                        return mutComputeCtx.convertDisabledCounterValue(counterValue, name, attDef.type)
+                    }
+                    if (attributes.has(name) && !mutComputeCtx.counterAttsToUpdate.contains(name)) {
+                        val counterValue = attributes[name]
+                        if (isNonEmptyCounterValue(counterValue)) {
+                            return counterValue
+                        }
                     }
                 }
                 return mutComputeCtx.calculateAtt(

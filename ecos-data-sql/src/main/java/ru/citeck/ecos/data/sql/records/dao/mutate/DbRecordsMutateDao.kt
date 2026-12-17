@@ -46,6 +46,7 @@ import ru.citeck.ecos.data.sql.repo.find.DbFindPage
 import ru.citeck.ecos.data.sql.service.DbDataService
 import ru.citeck.ecos.model.lib.attributes.dto.AttributeDef
 import ru.citeck.ecos.model.lib.attributes.dto.AttributeType
+import ru.citeck.ecos.model.lib.attributes.dto.computed.ComputedAttType
 import ru.citeck.ecos.model.lib.status.constants.StatusConstants
 import ru.citeck.ecos.model.lib.type.dto.QueryPermsPolicy
 import ru.citeck.ecos.model.lib.type.dto.TypeInfo
@@ -227,6 +228,7 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
         record: LocalRecordAtts,
         typeInfo: TypeInfo? = null,
         typeAttColumnsArg: List<EcosAttColumnDef>? = null,
+        disableCountersArg: Boolean = false
     ): DbEntity? {
 
         val isMutationFromChild = record.getAtt(RecMutAssocHandler.MUTATION_FROM_CHILD_FLAG).asBoolean()
@@ -266,9 +268,24 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
 
         val isMutationFromParent = record.getAtt(RecMutAssocHandler.MUTATION_FROM_PARENT_FLAG).asBoolean()
 
+        val counterAttsToUpdate = extractCountersToUpdate(record.attributes)
+        val disableCounters = disableCountersArg || record.getAtt(DbRecordsControlAtts.DISABLE_COUNTERS).asBoolean()
+        record.attributes.remove(DbRecordsControlAtts.DISABLE_COUNTERS)
+        if (disableCounters && !isRunAsSystem) {
+            error("${DbRecordsControlAtts.DISABLE_COUNTERS} attribute can't be used outside of system context")
+        }
+        if (disableCounters && counterAttsToUpdate.isNotEmpty()) {
+            error(
+                "${DbRecordsControlAtts.DISABLE_COUNTERS} can't be used with " +
+                    "'${DbRecordsControlAtts.UPDATE_COUNTER_ATT}' in the same mutation. " +
+                    "Record: ${daoCtx.getGlobalRef(record.id)}"
+            )
+        }
+
         val mutComputeContext = MutationComputeContext(
             daoCtx = daoCtx,
-            counterAttsToUpdate = extractCountersToUpdate(record.attributes)
+            counterAttsToUpdate = counterAttsToUpdate,
+            disableCounters = disableCounters
         )
 
         // The workspace this mutation aims its record at, and whether this user may put a record
@@ -388,6 +405,16 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
         val currentUser = AuthContext.getCurrentUser()
         val currentUserRefId = daoCtx.getOrCreateUserRefId(currentUser)
 
+        val effectiveComputeContext = if (!isNewEntity && mutComputeContext.disableCounters) {
+            MutationComputeContext(
+                daoCtx = daoCtx,
+                counterAttsToUpdate = counterAttsToUpdate,
+                disableCounters = false
+            )
+        } else {
+            mutComputeContext
+        }
+
         val mutCtx = MutationContext(
             record = record,
             typeInfo = typeInfo,
@@ -408,7 +435,8 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
             disableAudit = disableAudit,
             isNewEntity = isNewEntity,
             extIdFromAtts = extIdFromAtts,
-            computeContext = mutComputeContext
+            computeContext = effectiveComputeContext,
+            disableCounters = disableCounters
         )
 
         val currentRunAsUser = runAsAuth.getUser()
@@ -889,6 +917,14 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
             }
         }
 
+        if (isNewEntity) {
+            mutCtx.computeContext.preFillDisabledCounters(
+                typeInfo = typeInfo,
+                attributes = recAttributes,
+                typeAttColumnsByAtt = mutCtx.typeAttColumnsByAtt
+            )
+        }
+
         dataService.doWithPermsPolicy(QueryPermsPolicy.PUBLIC) {
             AuthContext.runAsSystem {
                 val fullColumnNames = fullColumns.mapTo(HashSet()) { it.name }
@@ -1252,15 +1288,27 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
             return daoCtx.recContentHandler.withContentDbDataAware {
                 val attsToCopy = DbRecord(daoCtx, entityToMutate, null).getAttsForCopy()
                 val newRec = LocalRecordAtts("", recAtts.deepCopy())
+                val counterAttIds = if (mutCtx.disableCounters) {
+                    val ids = mutCtx.typeInfo.model.getAllAttributes()
+                        .filter { it.computed.type == ComputedAttType.COUNTER }
+                        .mapTo(HashSet()) { it.id }
+                    if (EntityRef.isNotEmpty(mutCtx.typeInfo.numTemplateRef)) {
+                        ids.add(RecordConstants.ATT_DOC_NUM)
+                    }
+                    ids
+                } else {
+                    emptySet()
+                }
                 attsToCopy.forEach { (k, v) ->
-                    if (!newRec.hasAtt(k)) {
+                    if (!newRec.hasAtt(k) && !counterAttIds.contains(k)) {
                         newRec.setAtt(k, v)
                     }
                 }
                 mutateRecordInTxn(
                     newRec,
                     mutCtx.typeInfo,
-                    mutCtx.typeAttColumns
+                    mutCtx.typeAttColumns,
+                    mutCtx.disableCounters
                 )
             }
         }
@@ -1700,7 +1748,8 @@ class DbRecordsMutateDao : DbRecordsDaoCtxAware {
             isRunAsSystemOrAdmin = mutCtx.isRunAsSystemOrAdmin,
             isNewEntity = mutCtx.isNewEntity,
             extIdFromAtts = mutCtx.extIdFromAtts,
-            computeContext = mutCtx.computeContext
+            computeContext = mutCtx.computeContext,
+            disableCounters = mutCtx.disableCounters
         )
         if (aspectRefsInDb.isNotEmpty()) {
             for (column in ecosTypeService.getColumnsForAspects(aspectRefsInDb)) {

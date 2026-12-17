@@ -31,7 +31,8 @@ class MutationContext(
     val isRunAsSystemOrAdmin: Boolean,
     val isNewEntity: Boolean,
     val extIdFromAtts: String,
-    val computeContext: MutationComputeContext
+    val computeContext: MutationComputeContext,
+    val disableCounters: Boolean = false
 ) {
 
     val knownColumnIds = HashSet<String>()

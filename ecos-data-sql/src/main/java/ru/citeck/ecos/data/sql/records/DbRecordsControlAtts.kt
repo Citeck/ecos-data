@@ -45,6 +45,32 @@ object DbRecordsControlAtts {
     const val DISABLE_EVENTS = "__disableEvents"
 
     /**
+     * Disable automatic counter increments ([ru.citeck.ecos.model.lib.attributes.dto.computed.ComputedAttType.COUNTER],
+     * including `_docNum` from `typeInfo.numTemplateRef`) when creating a new record, for example
+     * during data import or migration when preserving original numbers or leaving them `null`.
+     *
+     * For each `COUNTER` attribute of the type, if the mutation payload contains a non-null value,
+     * that value is coerced to the attribute's column type, stored, and exposed to dependent
+     * computed attributes (`TEMPLATE`, `SCRIPT`), `dispNameTemplate`, and `localIdTemplate` in the
+     * same mutation. If the key is omitted or `null`, the attribute stays `null` without calling
+     * `ecosNumService`.
+     *
+     * Applies only to the mutated record itself (including a copy created by mutating an existing
+     * record with a new unused `id`) and is not propagated to parent/child mutations in
+     * [ru.citeck.ecos.data.sql.records.dao.mutate.RecMutAssocHandler] (back-reference updates only
+     * mutate existing records where counters do not run, and inline child creation from content
+     * objects does not propagate mutation control flags).
+     *
+     * Has no effect when updating an existing record: omitted counter attributes keep their stored
+     * values without calling `ecosNumService`, explicitly supplied counter values (or [FULL_ATTS])
+     * follow normal update rules, and explicit ID regeneration via [UPDATE_ID] retains its normal
+     * update behavior.
+     *
+     * System context only. Cannot be used together with [UPDATE_COUNTER_ATT] in the same mutation.
+     */
+    const val DISABLE_COUNTERS = "__disableCounters"
+
+    /**
      * Trigger a permissions recalculation for the record instead of a regular save.
      * Admin/system context only.
      */
