@@ -7,6 +7,7 @@ import ru.citeck.ecos.data.sql.dto.DbColumnType
 import ru.citeck.ecos.data.sql.records.DbRecordsUtils
 import ru.citeck.ecos.data.sql.records.dao.DbRecordsDaoCtx
 import ru.citeck.ecos.data.sql.records.dao.atts.DbRecord
+import ru.citeck.ecos.data.sql.records.utils.DbAttValueUtils
 import ru.citeck.ecos.data.sql.records.utils.DbDateUtils
 import ru.citeck.ecos.data.sql.records.utils.DbReadToleranceLog
 import ru.citeck.ecos.data.sql.records.workspace.DbWorkspaceDesc
@@ -485,6 +486,14 @@ class DbRecordsQueryDao(private val daoCtx: DbRecordsDaoCtx) {
                     }
 
                     else -> {
+                        if (isReverseAssocAtt(attribute)) {
+                            return@mapAttributePredicates processReverseAssocPredicate(
+                                currentPred,
+                                queryCtx,
+                                assocTableJoins,
+                                assocsTableExists
+                            )
+                        }
 
                         var attDef: AttributeDef? = typeData.getAttribute(attribute)
 
@@ -827,7 +836,15 @@ class DbRecordsQueryDao(private val daoCtx: DbRecordsDaoCtx) {
             var newPred = it
             if (attId != DbRecord.ATT_ASPECTS &&
                 newPred is ValuePredicate &&
-                (AttributeType.isAssocLike(attDef?.type) || PROPS_WITH_REFS.contains(attId))
+                (
+                    AttributeType.isAssocLike(attDef?.type) ||
+                        PROPS_WITH_REFS.contains(attId) ||
+                        (
+                            isReverseAssocAtt(attId) &&
+                                attId.length > DbRecord.ASSOC_SRC_ATT_PREFIX.length &&
+                                isSupportedReverseAssocPredicateType(newPred.getType())
+                            )
+                    )
             ) {
                 newPred = ValuePredicate(
                     newPred.getAttribute(),
@@ -837,6 +854,61 @@ class DbRecordsQueryDao(private val daoCtx: DbRecordsDaoCtx) {
             }
             newPred
         }
+    }
+
+    private fun isReverseAssocAtt(attribute: String): Boolean {
+        return attribute.startsWith(DbRecord.ASSOC_SRC_ATT_PREFIX) && !attribute.contains('.')
+    }
+
+    private fun isSupportedReverseAssocPredicateType(type: ValuePredicate.Type): Boolean {
+        return type == ValuePredicate.Type.EQ ||
+            type == ValuePredicate.Type.IN ||
+            type == ValuePredicate.Type.CONTAINS
+    }
+
+    private fun processReverseAssocPredicate(
+        predicate: ValuePredicate,
+        queryCtx: DbFindQueryContext,
+        assocTableJoins: MutableList<AssocTableJoin>,
+        assocsTableExists: Boolean
+    ): Predicate {
+        val attribute = predicate.getAttribute()
+        val assocAtt = attribute.substring(DbRecord.ASSOC_SRC_ATT_PREFIX.length)
+        val predType = predicate.getType()
+        val value = predicate.getValue()
+
+        if (assocAtt.isEmpty() ||
+            !assocsTableExists ||
+            !isSupportedReverseAssocPredicateType(predType)
+        ) {
+            return Predicates.alwaysFalse()
+        }
+        val attId = assocsService.getIdForAtt(assocAtt)
+        if (attId == -1L) {
+            return Predicates.alwaysFalse()
+        }
+        if (value.isNull() ||
+            (value.isTextual() && value.asText().isEmpty()) ||
+            (value.isArray() && value.isEmpty()) ||
+            (predType == ValuePredicate.Type.IN && !value.isArray())
+        ) {
+            return Predicates.alwaysFalse()
+        }
+        val refIds = DbAttValueUtils.anyToSetOfLongs(value)
+        if (refIds.isEmpty() || refIds.all { it < 0 }) {
+            return Predicates.alwaysFalse()
+        }
+
+        val joinAtt = "$attribute-${queryCtx.assocJoinsCounter.incrementAndGet()}"
+        assocTableJoins.add(
+            AssocTableJoin(
+                attId = attId,
+                attribute = joinAtt,
+                srcColumn = DbEntity.REF_ID,
+                target = false
+            )
+        )
+        return ValuePredicate(joinAtt, predType, value)
     }
 
     private fun replaceRefsToIds(value: DataValue): DataValue {

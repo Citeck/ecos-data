@@ -18,7 +18,7 @@
 
     <properties>
 
-        <revision>1.77.0</revision>
+        <revision>1.78.0</revision>
 
         <ecos.commons.version>3.9.0</ecos.commons.version>
         <ecos.records.version>3.76.12</ecos.records.version>

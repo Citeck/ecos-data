@@ -121,6 +121,11 @@ object DbRecordsQueryUtils {
             val predToTest = predicates[i]
             if (predToTest !is ValuePredicate ||
                 predToTest.getAttribute() != attribute ||
+                (
+                    predToTest.getType() != ValuePredicate.Type.EQ &&
+                        predToTest.getType() != ValuePredicate.Type.CONTAINS &&
+                        predToTest.getType() != ValuePredicate.Type.IN
+                    ) ||
                 getValueElementType(predToTest.getValue()) != valueElemType
             ) {
 
